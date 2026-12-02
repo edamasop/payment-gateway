@@ -108,6 +108,11 @@ func handleCreatePayment(w http.ResponseWriter, r *http.Request) {
 	}
 
 	idempotencyKey := r.Header.Get("X-Idempotency-Key")
+	// Forward the caller's W3C trace context to the webhook. The gateway does
+	// not create spans itself, but echoing the header lets the payment service
+	// attach its webhook span to the same trace as the charge request.
+	traceparent := r.Header.Get("traceparent")
+	tracestate := r.Header.Get("tracestate")
 
 	if idempotencyKey != "" {
 		idempotencyMu.Lock()
@@ -162,7 +167,7 @@ func handleCreatePayment(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Asynchronously trigger customer interaction delay & webhook dispatching thread
-	go simulateUserPayment(req.PaymentID, req.OrderID, mockTxID, req.WebhookURL)
+	go simulateUserPayment(req.PaymentID, req.OrderID, mockTxID, req.WebhookURL, traceparent, tracestate)
 }
 
 func remember(key string, resp GatewayResponse) {
@@ -176,7 +181,7 @@ func remember(key string, resp GatewayResponse) {
 }
 
 // simulateUserPayment mimics async credit card processor delays and callback execution
-func simulateUserPayment(paymentID, orderID, txID, webhookURL string) {
+func simulateUserPayment(paymentID, orderID, txID, webhookURL, traceparent, tracestate string) {
 	// Simulate delay: user takes between 2 and 5 seconds to pass 3D Secure / enter dynamic OTP code
 	holdTime := time.Duration(rand.Intn(3)+2) * time.Second
 	time.Sleep(holdTime)
@@ -212,10 +217,10 @@ func simulateUserPayment(paymentID, orderID, txID, webhookURL string) {
 	log.Printf("[Gateway Async Event] Sending webhook payload back to PaymentService (%s) -> Status: %s", webhookURL, status)
 
 	// The gateway retries callbacks: the payment service must be idempotent.
-	deliverWebhook(webhookURL, payload, signature)
+	deliverWebhook(webhookURL, payload, signature, traceparent, tracestate)
 }
 
-func deliverWebhook(webhookURL string, payload []byte, signature string) {
+func deliverWebhook(webhookURL string, payload []byte, signature, traceparent, tracestate string) {
 	client := &http.Client{Timeout: webhookTimeout}
 
 	var lastErr error
@@ -229,6 +234,12 @@ func deliverWebhook(webhookURL string, payload []byte, signature string) {
 		}
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("X-Signature", signature)
+		if traceparent != "" {
+			req.Header.Set("traceparent", traceparent)
+		}
+		if tracestate != "" {
+			req.Header.Set("tracestate", tracestate)
+		}
 
 		resp, err := client.Do(req)
 		switch {
